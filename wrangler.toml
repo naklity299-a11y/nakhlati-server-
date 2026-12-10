@@ -1,0 +1,19 @@
+name = "nakhlati-majlis"
+main = "index.js"
+compatibility_date = "2026-11-01"
+
+[[durable_objects.bindings]]
+name = "HUB"
+class_name = "Hub"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["Hub"]
+
+[triggers]
+crons = ["*/15 * * * *"]
+
+[vars]
+SB_URL = "https://kpkcnithxxvfoeheokek.supabase.co"
+VAPID_PUBLIC = "BF3Myqwbj4vmvxRi57nr1fIVJMu2sNf6rCootH9PBP0iMreilyc6-9NS6Wk0sem5pLBsC3hTQPuXo6rCNnu_6m0"
+VAPID_SUB = "mailto:naklity299@gmail.com"

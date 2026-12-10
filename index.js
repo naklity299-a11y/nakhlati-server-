@@ -1,0 +1,209 @@
+/* سيرفر نخلتي: المجلس الصوتي + الإشعارات
+   سيرفر المجلس الصوتي لتطبيق نخلتي — Cloudflare Worker + Durable Object + Cloudflare Realtime (SFU)
+   المتغيرات المطلوبة (Settings → Variables and Secrets):
+     CF_APP_ID     = رقم تطبيق Realtime
+     CF_APP_TOKEN  = توكن تطبيق Realtime   (Secret)
+     OWNER_KEY     = مفتاح المالك (اختياري، أي كلمة سر طويلة)  (Secret)  */
+
+const CF = env => `https://rtc.live.cloudflare.com/v1/apps/${env.CF_APP_ID}`;
+const H = { 'access-control-allow-origin': '*', 'access-control-allow-methods': 'GET,POST,PUT,OPTIONS', 'access-control-allow-headers': 'content-type' };
+const json = (o, s = 200) => new Response(JSON.stringify(o), { status: s, headers: { ...H, 'content-type': 'application/json' } });
+const rnd = n => [...crypto.getRandomValues(new Uint8Array(n))].map(b => b.toString(16).padStart(2, '0')).join('');
+const MAX_MEMBERS = 60;
+
+export default {
+  async fetch(req, env) {
+    if (req.method === 'OPTIONS') return new Response(null, { status: 204, headers: H });
+    return env.HUB.get(env.HUB.idFromName('hub')).fetch(req);
+  },
+  async scheduled(ev, env, ctx) { ctx.waitUntil(runNotify(env)); }
+};
+
+export class Hub {
+  constructor(state, env) { this.env = env; this.rooms = new Map(); }
+
+  async fetch(req) {
+    const u = new URL(req.url), p = u.pathname.replace(/\/+$/, '') || '/';
+    try {
+      if (p === '/') return json({ app: 'nakhlati-majlis' });
+      if (p === '/rooms' && req.method === 'GET') return this.list(u);
+      if (p === '/rooms' && req.method === 'POST') return this.create(await req.json().catch(() => ({})));
+      if (p === '/ws') return this.join(req, u);
+      const m = p.match(/^\/sfu\/([^/]+)\/([^/]+)\/(new|tracks|reneg)$/);
+      if (m) return this.sfu(req, m[1], m[2], m[3]);
+      return json({ error: 'not found' }, 404);
+    } catch (e) { return json({ error: String(e && e.message || e) }, 500); }
+  }
+
+  clean() { const now = Date.now(); for (const [id, r] of this.rooms) if (!r.mem.size && now - r.touched > 120000) this.rooms.delete(id); }
+
+  list(u) {
+    this.clean();
+    const ids = (u.searchParams.get('ids') || '').split(',').filter(Boolean);
+    const pick = ids.length ? ids.map(i => this.rooms.get(i)).filter(Boolean) : [...this.rooms.values()].filter(r => !r.group);
+    return json({ rooms: pick.map(r => ({ id: r.id, name: r.name, n: r.mem.size, live: [...r.mem.values()].some(x => x.role === 'mod') })) });
+  }
+
+  newRoom(id, name, max, group) {
+    const r = { id, name: String(name || 'مجلس').slice(0, 60), max: Math.min(5, Math.max(1, max | 0 || 3)), modKey: rnd(16), mem: new Map(), group: !!group, touched: Date.now() };
+    this.rooms.set(id, r); return r;
+  }
+
+  create(b) { this.clean(); const r = this.newRoom('r' + rnd(6), b.name, b.max, false); return json({ id: r.id, modKey: r.modKey }); }
+
+  join(req, u) {
+    if (req.headers.get('Upgrade') !== 'websocket') return json({ error: 'websocket only' }, 426);
+    const id = u.searchParams.get('room') || '';
+    let r = this.rooms.get(id);
+    const isGroup = /^g-[\w-]{1,80}$/.test(id);
+    if (!r && isGroup) r = this.newRoom(id, u.searchParams.get('name'), 3, true);
+    const pair = new WebSocketPair(), ws = pair[1];
+    ws.accept();
+    if (!r) { ws.close(4001, 'no room'); return new Response(null, { status: 101, webSocket: pair[0] }); }
+    if (r.mem.size >= MAX_MEMBERS) { ws.close(4002, 'full'); return new Response(null, { status: 101, webSocket: pair[0] }); }
+    const ak = u.searchParams.get('ak'), mk = u.searchParams.get('mk');
+    const isMod = (mk && mk === r.modKey) || (ak && this.env.OWNER_KEY && ak === this.env.OWNER_KEY) || (r.group && u.searchParams.get('gm') === '1');
+    const m = { c: rnd(6), key: rnd(16), nick: String(u.searchParams.get('nick') || '؟').slice(0, 30), d: u.searchParams.get('d') | 0, role: isMod ? 'mod' : 'ls', hand: 0, mute: false, sid: null, tr: null, ws };
+    r.mem.set(m.c, m); r.touched = Date.now();
+    this.send(m, { t: 'me', c: m.c, key: m.key, role: m.role });
+    this.bc(r);
+    ws.addEventListener('message', e => { let o; try { o = JSON.parse(e.data) } catch (x) { return } this.onMsg(r, m, o) });
+    const bye = () => { if (r.mem.get(m.c) === m) { r.mem.delete(m.c); r.touched = Date.now(); this.bc(r) } };
+    ws.addEventListener('close', bye); ws.addEventListener('error', bye);
+    return new Response(null, { status: 101, webSocket: pair[0] });
+  }
+
+  onMsg(r, m, o) {
+    const mod = m.role === 'mod', tg = o.c && r.mem.get(o.c);
+    switch (o.t) {
+      case 'hand': if (m.role === 'ls') { m.hand = o.v ? Date.now() : 0; this.bc(r) } break;
+      case 'mute': m.mute = !!o.v; this.bc(r); break;
+      case 'leave': if (m.role === 'sp') m.role = 'ls'; m.tr = null; m.mute = false; this.bc(r); break;
+      case 'allow':
+        if (!mod || !tg || tg.role !== 'ls') break;
+        if ([...r.mem.values()].filter(x => x.role === 'sp').length >= r.max) { this.send(m, { t: 'err', e: 'max' }); break }
+        tg.role = 'sp'; tg.hand = 0; this.send(tg, { t: 'go' }); this.bc(r); break;
+      case 'stop': if (mod && tg && tg.role === 'sp') { tg.role = 'ls'; tg.tr = null; tg.mute = false; this.send(tg, { t: 'stop' }); this.bc(r) } break;
+      case 'kick': if (mod && tg && tg !== m) { r.mem.delete(tg.c); try { tg.ws.close(4000, 'kicked') } catch (e) { } this.bc(r) } break;
+      case 'max': if (mod) { r.max = Math.min(5, Math.max(1, o.v | 0)); this.bc(r) } break;
+      case 'end': if (mod) { for (const x of r.mem.values()) try { x.ws.close(4001, 'ended') } catch (e) { } r.mem.clear(); this.rooms.delete(r.id) } break;
+    }
+  }
+
+  send(m, o) { try { m.ws.send(JSON.stringify(o)) } catch (e) { } }
+  bc(r) {
+    const st = { t: 'st', room: { id: r.id, name: r.name, max: r.max }, mem: [...r.mem.values()].map(x => ({ c: x.c, nick: x.nick, d: x.d, role: x.role, hand: x.hand, mute: x.mute, sid: x.sid, tr: x.tr })) };
+    for (const x of r.mem.values()) this.send(x, st);
+  }
+
+  async sfu(req, roomId, key, op) {
+    const r = this.rooms.get(roomId);
+    const m = r && [...r.mem.values()].find(x => x.key === key);
+    if (!m) return json({ error: 'not in room' }, 403);
+    const auth = { Authorization: `Bearer ${this.env.CF_APP_TOKEN}`, 'content-type': 'application/json' };
+    if (op === 'new') {
+      const res = await fetch(`${CF(this.env)}/sessions/new`, { method: 'POST', headers: auth });
+      const o = await res.json(); if (o.sessionId) m.sid = o.sessionId; return json(o, res.status);
+    }
+    if (!m.sid) return json({ error: 'no session' }, 400);
+    const body = await req.json().catch(() => ({}));
+    if (op === 'tracks') {
+      const local = (body.tracks || []).find(x => x.location === 'local');
+      if (local && m.role === 'ls') return json({ error: 'not allowed to speak' }, 403);
+      const res = await fetch(`${CF(this.env)}/sessions/${m.sid}/tracks/new`, { method: 'POST', headers: auth, body: JSON.stringify(body) });
+      const o = await res.json();
+      if (local && res.ok && !o.errorCode) { m.tr = local.trackName; this.bc(r) }
+      return json(o, res.status);
+    }
+    const res = await fetch(`${CF(this.env)}/sessions/${m.sid}/renegotiate`, { method: 'PUT', headers: auth, body: JSON.stringify(body) });
+    return json(await res.json(), res.status);
+  }
+}
+
+
+/* ======================= الإشعارات (تشتغل كل ربع ساعة) =======================
+   متغيرات إضافية: SB_URL, SB_SERVICE_KEY (Secret), VAPID_PUBLIC, VAPID_PRIVATE_JWK (Secret), VAPID_SUB  */
+const AYAT = [["إِنَّ اللَّهَ يُحِبُّ التَّوَّابِينَ وَيُحِبُّ الْمُتَطَهِّرِينَ", "البقرة 222"], ["لَا تَقْنَطُوا مِن رَّحْمَةِ اللَّهِ", "الزمر 53"], ["وَالَّذِينَ جَاهَدُوا فِينَا لَنَهْدِيَنَّهُمْ سُبُلَنَا", "العنكبوت 69"], ["فَإِنَّ مَعَ الْعُسْرِ يُسْرًا", "الشرح 5"], ["قُل لِّلْمُؤْمِنِينَ يَغُضُّوا مِنْ أَبْصَارِهِمْ", "النور 30"], ["فَاذْكُرُونِي أَذْكُرْكُمْ وَاشْكُرُوا لِي وَلَا تَكْفُرُونِ", "البقرة 152"], ["إِنَّ مَعَ الْعُسْرِ يُسْرًا", "الشرح 6"], ["وَمَنْ يَعْمَلْ سُوءًا أَوْ يَظْلِمْ نَفْسَهُ ثُمَّ يَسْتَغْفِرِ اللَّهَ يَجِدِ اللَّهَ غَفُورًا رَحِيمًا", "النساء 110"], ["قَالَ رَبِّ اشْرَحْ لِي صَدْرِي", "طه 25"], ["وَيَسِّرْ لِي أَمْرِي", "طه 26"], ["نَبِّئْ عِبَادِي أَنِّي أَنَا الْغَفُورُ الرَّحِيمُ", "الحجر 49"], ["وَإِنِّي لَغَفَّارٌ لِمَنْ تَابَ وَآمَنَ وَعَمِلَ صَالِحًا ثُمَّ اهْتَدَىٰ", "طه 82"], ["يَا أَيُّهَا الَّذِينَ آمَنُوا اسْتَعِينُوا بِالصَّبْرِ وَالصَّلَاةِ ۚ إِنَّ اللَّهَ مَعَ الصَّابِرِينَ", "البقرة 153"], ["أَلَمْ يَعْلَمْ بِأَنَّ اللَّهَ يَرَىٰ", "العلق 14"], ["يَعْلَمُ خَائِنَةَ الْأَعْيُنِ وَمَا تُخْفِي الصُّدُورُ", "غافر 19"], ["وَلَا تَقْرَبُوا الزِّنَا ۖ إِنَّهُ كَانَ فَاحِشَةً وَسَاءَ سَبِيلًا", "الإسراء 32"], ["وَالَّذِينَ هُمْ لِفُرُوجِهِمْ حَافِظُونَ", "المؤمنون 5"], ["قَدْ أَفْلَحَ مَنْ زَكَّاهَا", "الشمس 9"], ["وَقَدْ خَابَ مَنْ دَسَّاهَا", "الشمس 10"], ["وَنَفْسٍ وَمَا سَوَّاهَا ۝ فَأَلْهَمَهَا فُجُورَهَا وَتَقْوَاهَا", "الشمس 7-8"], ["وَأَمَّا مَنْ خَافَ مَقَامَ رَبِّهِ وَنَهَى النَّفْسَ عَنِ الْهَوَىٰ", "النازعات 40"], ["فَإِنَّ الْجَنَّةَ هِيَ الْمَأْوَىٰ", "النازعات 41"], ["وَإِمَّا يَنْزَغَنَّكَ مِنَ الشَّيْطَانِ نَزْغٌ فَاسْتَعِذْ بِاللَّهِ ۚ إِنَّهُ سَمِيعٌ عَلِيمٌ", "الأعراف 200"], ["مِنْ شَرِّ الْوَسْوَاسِ الْخَنَّاسِ ۝ الَّذِي يُوَسْوِسُ فِي صُدُورِ النَّاسِ", "الناس 4-5"], ["قَالَا رَبَّنَا ظَلَمْنَا أَنْفُسَنَا وَإِنْ لَمْ تَغْفِرْ لَنَا وَتَرْحَمْنَا لَنَكُونَنَّ مِنَ الْخَاسِرِينَ", "الأعراف 23"], ["وَاسْتَغْفِرُوا رَبَّكُمْ ثُمَّ تُوبُوا إِلَيْهِ ۚ إِنَّ رَبِّي رَحِيمٌ وَدُودٌ", "هود 90"], ["وَهُوَ الَّذِي يَقْبَلُ التَّوْبَةَ عَنْ عِبَادِهِ وَيَعْفُو عَنِ السَّيِّئَاتِ وَيَعْلَمُ مَا تَفْعَلُونَ", "الشورى 25"], ["وَمَنْ تَابَ وَعَمِلَ صَالِحًا فَإِنَّهُ يَتُوبُ إِلَى اللَّهِ مَتَابًا", "الفرقان 71"], ["قَالَ وَمَنْ يَقْنَطُ مِنْ رَحْمَةِ رَبِّهِ إِلَّا الضَّالُّونَ", "الحجر 56"], ["فَقُلْتُ اسْتَغْفِرُوا رَبَّكُمْ إِنَّهُ كَانَ غَفَّارًا", "نوح 10"], ["يُرِيدُ اللَّهُ أَنْ يُخَفِّفَ عَنْكُمْ ۚ وَخُلِقَ الْإِنْسَانُ ضَعِيفًا", "النساء 28"], ["وَاسْتَعِينُوا بِالصَّبْرِ وَالصَّلَاةِ ۚ وَإِنَّهَا لَكَبِيرَةٌ إِلَّا عَلَى الْخَاشِعِينَ", "البقرة 45"], ["فَاصْبِرْ صَبْرًا جَمِيلًا", "المعارج 5"], ["وَلِرَبِّكَ فَاصْبِرْ", "المدثر 7"], ["وَاصْبِرْ فَإِنَّ اللَّهَ لَا يُضِيعُ أَجْرَ الْمُحْسِنِينَ", "هود 115"], ["وَلَا تَهِنُوا وَلَا تَحْزَنُوا وَأَنْتُمُ الْأَعْلَوْنَ إِنْ كُنْتُمْ مُؤْمِنِينَ", "آل عمران 139"], ["الَّذِينَ إِذَا أَصَابَتْهُمْ مُصِيبَةٌ قَالُوا إِنَّا لِلَّهِ وَإِنَّا إِلَيْهِ رَاجِعُونَ", "البقرة 156"], ["أُولَٰئِكَ عَلَيْهِمْ صَلَوَاتٌ مِنْ رَبِّهِمْ وَرَحْمَةٌ ۖ وَأُولَٰئِكَ هُمُ الْمُهْتَدُونَ", "البقرة 157"], ["مَا وَدَّعَكَ رَبُّكَ وَمَا قَلَىٰ", "الضحى 3"], ["وَلَلْآخِرَةُ خَيْرٌ لَكَ مِنَ الْأُولَىٰ", "الضحى 4"], ["وَلَسَوْفَ يُعْطِيكَ رَبُّكَ فَتَرْضَىٰ", "الضحى 5"], ["إِيَّاكَ نَعْبُدُ وَإِيَّاكَ نَسْتَعِينُ", "الفاتحة 5"], ["اهْدِنَا الصِّرَاطَ الْمُسْتَقِيمَ", "الفاتحة 6"], ["قَدْ أَفْلَحَ الْمُؤْمِنُونَ", "المؤمنون 1"], ["الَّذِينَ هُمْ فِي صَلَاتِهِمْ خَاشِعُونَ", "المؤمنون 2"], ["وَالَّذِينَ هُمْ عَنِ اللَّغْوِ مُعْرِضُونَ", "المؤمنون 3"], ["قَدْ أَفْلَحَ مَنْ تَزَكَّىٰ", "الأعلى 14"], ["وَذَكَرَ اسْمَ رَبِّهِ فَصَلَّىٰ", "الأعلى 15"], ["بَلْ تُؤْثِرُونَ الْحَيَاةَ الدُّنْيَا", "الأعلى 16"], ["وَالْآخِرَةُ خَيْرٌ وَأَبْقَىٰ", "الأعلى 17"], ["يَا أَيُّهَا الَّذِينَ آمَنُوا اذْكُرُوا اللَّهَ ذِكْرًا كَثِيرًا", "الأحزاب 41"], ["وَسَبِّحُوهُ بُكْرَةً وَأَصِيلًا", "الأحزاب 42"], ["وَاذْكُرِ اسْمَ رَبِّكَ وَتَبَتَّلْ إِلَيْهِ تَبْتِيلًا", "المزمل 8"], ["فَفِرُّوا إِلَى اللَّهِ ۖ إِنِّي لَكُمْ مِنْهُ نَذِيرٌ مُبِينٌ", "الذاريات 50"], ["وَمَا خَلَقْتُ الْجِنَّ وَالْإِنْسَ إِلَّا لِيَعْبُدُونِ", "الذاريات 56"], ["وَأَنْ لَيْسَ لِلْإِنْسَانِ إِلَّا مَا سَعَىٰ", "النجم 39"], ["وَأَنَّ سَعْيَهُ سَوْفَ يُرَىٰ", "النجم 40"], ["ثُمَّ يُجْزَاهُ الْجَزَاءَ الْأَوْفَىٰ", "النجم 41"], ["يَا أَيُّهَا الَّذِينَ آمَنُوا إِنْ تَنْصُرُوا اللَّهَ يَنْصُرْكُمْ وَيُثَبِّتْ أَقْدَامَكُمْ", "محمد 7"], ["أَحَسِبَ النَّاسُ أَنْ يُتْرَكُوا أَنْ يَقُولُوا آمَنَّا وَهُمْ لَا يُفْتَنُونَ", "العنكبوت 2"], ["إِنَّ اللَّهَ مَعَ الَّذِينَ اتَّقَوْا وَالَّذِينَ هُمْ مُحْسِنُونَ", "النحل 128"], ["إِنَّ الَّذِينَ يَخْشَوْنَ رَبَّهُمْ بِالْغَيْبِ لَهُمْ مَغْفِرَةٌ وَأَجْرٌ كَبِيرٌ", "الملك 12"], ["هَلْ جَزَاءُ الْإِحْسَانِ إِلَّا الْإِحْسَانُ", "الرحمن 60"], ["فَمَنْ يَعْمَلْ مِثْقَالَ ذَرَّةٍ خَيْرًا يَرَهُ", "الزلزلة 7"], ["وَمَنْ يَعْمَلْ مِثْقَالَ ذَرَّةٍ شَرًّا يَرَهُ", "الزلزلة 8"], ["وَلَا أُقْسِمُ بِالنَّفْسِ اللَّوَّامَةِ", "القيامة 2"], ["بَلِ الْإِنْسَانُ عَلَىٰ نَفْسِهِ بَصِيرَةٌ", "القيامة 14"], ["إِنَّا هَدَيْنَاهُ السَّبِيلَ إِمَّا شَاكِرًا وَإِمَّا كَفُورًا", "الإنسان 3"], ["وَهَدَيْنَاهُ النَّجْدَيْنِ", "البلد 10"], ["فَلَا اقْتَحَمَ الْعَقَبَةَ", "البلد 11"], ["يَا أَيُّهَا الْإِنْسَانُ مَا غَرَّكَ بِرَبِّكَ الْكَرِيمِ", "الانفطار 6"], ["يَا أَيُّهَا الْإِنْسَانُ إِنَّكَ كَادِحٌ إِلَىٰ رَبِّكَ كَدْحًا فَمُلَاقِيهِ", "الانشقاق 6"], ["لَقَدْ خَلَقْنَا الْإِنْسَانَ فِي أَحْسَنِ تَقْوِيمٍ", "التين 4"], ["كَلَّا لَا تُطِعْهُ وَاسْجُدْ وَاقْتَرِبْ", "العلق 19"], ["فَأَمَّا مَنْ أَعْطَىٰ وَاتَّقَىٰ ۝ وَصَدَّقَ بِالْحُسْنَىٰ ۝ فَسَنُيَسِّرُهُ لِلْيُسْرَىٰ", "الليل 5-7"], ["فَإِذَا فَرَغْتَ فَانْصَبْ", "الشرح 7"], ["وَإِلَىٰ رَبِّكَ فَارْغَبْ", "الشرح 8"], ["وَالْعَصْرِ ۝ إِنَّ الْإِنْسَانَ لَفِي خُسْرٍ ۝ إِلَّا الَّذِينَ آمَنُوا وَعَمِلُوا الصَّالِحَاتِ وَتَوَاصَوْا بِالْحَقِّ وَتَوَاصَوْا بِالصَّبْرِ", "العصر 1-3"], ["قُلْ إِنَّ صَلَاتِي وَنُسُكِي وَمَحْيَايَ وَمَمَاتِي لِلَّهِ رَبِّ الْعَالَمِينَ", "الأنعام 162"], ["الَّذِي خَلَقَنِي فَهُوَ يَهْدِينِ", "الشعراء 78"], ["وَإِذَا مَرِضْتُ فَهُوَ يَشْفِينِ", "الشعراء 80"], ["وَالَّذِي يُمِيتُنِي ثُمَّ يُحْيِينِ", "الشعراء 81"], ["وَالَّذِي أَطْمَعُ أَنْ يَغْفِرَ لِي خَطِيئَتِي يَوْمَ الدِّينِ", "الشعراء 82"], ["وَمِنْهُمْ مَنْ يَقُولُ رَبَّنَا آتِنَا فِي الدُّنْيَا حَسَنَةً وَفِي الْآخِرَةِ حَسَنَةً وَقِنَا عَذَابَ النَّارِ", "البقرة 201"], ["قُلْ أَعُوذُ بِرَبِّ النَّاسِ ۝ مَلِكِ النَّاسِ ۝ إِلَٰهِ النَّاسِ", "الناس 1-3"], ["يَا أَيَّتُهَا النَّفْسُ الْمُطْمَئِنَّةُ", "الفجر 27"], ["ارْجِعِي إِلَىٰ رَبِّكِ رَاضِيَةً مَرْضِيَّةً", "الفجر 28"], ["فَادْخُلِي فِي عِبَادِي", "الفجر 29"], ["وَادْخُلِي جَنَّتِي", "الفجر 30"], ["قَالَ لَا تَخَافَا ۖ إِنَّنِي مَعَكُمَا أَسْمَعُ وَأَرَىٰ", "طه 46"]];
+const GYM_MSG = [
+  ['تمرنت اليوم؟ 💪', 'جسمك القوي يساعد عقلك يصمد. تمرينك ينتظرك.'],
+  ['يلا تمرينك 🏋️', '٣٠ دقيقة تمرين تفرق في يومك كله.'],
+  ['لا تكسر السلسلة 🔥', 'قوم تمرّن ولو شوي. الاستمرار أهم من الكمال.'],
+  ['العضلة تنبني بالاستمرار', 'مو بالحماس. افتح تمرين اليوم وابدأ.'],
+  ['كل جولة تلعبها', 'تقوّي إرادتك قبل عضلك. يلا! 💪']];
+const GYM_EN = [['Did you train today? 💪', 'A strong body helps a steady mind. Your workout is waiting.'], ['Workout time 🏋️', '30 minutes can change your whole day.'], ['Keep the streak 🔥', 'Train even a little. Consistency beats perfection.']];
+
+const b64u = b => btoa(String.fromCharCode(...new Uint8Array(b))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+const ub64 = s => { s = s.replace(/-/g, '+').replace(/_/g, '/'); while (s.length % 4) s += '='; const r = atob(s), a = new Uint8Array(r.length); for (let i = 0; i < r.length; i++) a[i] = r.charCodeAt(i); return a };
+const cat = (...a) => { const n = a.reduce((x, y) => x + y.length, 0), o = new Uint8Array(n); let i = 0; for (const x of a) { o.set(x, i); i += x.length } return o };
+const te = new TextEncoder();
+async function hkdf(salt, ikm, info, len) {
+  const k = await crypto.subtle.importKey('raw', ikm, 'HKDF', false, ['deriveBits']);
+  return new Uint8Array(await crypto.subtle.deriveBits({ name: 'HKDF', hash: 'SHA-256', salt, info }, k, len * 8));
+}
+async function vapidJWT(env, aud) {
+  const h = b64u(te.encode(JSON.stringify({ typ: 'JWT', alg: 'ES256' })));
+  const p = b64u(te.encode(JSON.stringify({ aud, exp: Math.floor(Date.now() / 1000) + 12 * 3600, sub: env.VAPID_SUB || 'mailto:admin@example.com' })));
+  const key = await crypto.subtle.importKey('jwk', JSON.parse(env.VAPID_PRIVATE_JWK), { name: 'ECDSA', namedCurve: 'P-256' }, false, ['sign']);
+  const sig = await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, key, te.encode(h + '.' + p));
+  return h + '.' + p + '.' + b64u(sig);
+}
+async function webPush(env, sub, payload) {
+  const ua = ub64(sub.p256dh), auth = ub64(sub.auth);
+  const as = await crypto.subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, true, ['deriveBits']);
+  const asPub = new Uint8Array(await crypto.subtle.exportKey('raw', as.publicKey));
+  const uaKey = await crypto.subtle.importKey('raw', ua, { name: 'ECDH', namedCurve: 'P-256' }, false, []);
+  const ecdh = new Uint8Array(await crypto.subtle.deriveBits({ name: 'ECDH', public: uaKey }, as.privateKey, 256));
+  const ikm = await hkdf(auth, ecdh, cat(te.encode('WebPush: info\0'), ua, asPub), 32);
+  const salt = crypto.getRandomValues(new Uint8Array(16));
+  const cek = await hkdf(salt, ikm, te.encode('Content-Encoding: aes128gcm\0'), 16);
+  const nonce = await hkdf(salt, ikm, te.encode('Content-Encoding: nonce\0'), 12);
+  const k = await crypto.subtle.importKey('raw', cek, 'AES-GCM', false, ['encrypt']);
+  const ct = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv: nonce }, k, cat(te.encode(JSON.stringify(payload)), new Uint8Array([2]))));
+  const body = cat(salt, new Uint8Array([0, 0, 16, 0, 65]), asPub, ct);
+  const u = new URL(sub.endpoint);
+  const jwt = await vapidJWT(env, u.origin);
+  const r = await fetch(sub.endpoint, { method: 'POST', body, headers: { 'Content-Encoding': 'aes128gcm', 'Content-Type': 'application/octet-stream', TTL: '43200', Urgency: 'normal', Authorization: `vapid t=${jwt}, k=${env.VAPID_PUBLIC}` } });
+  return r.status;
+}
+function localNow(tz, ms) {
+  let parts; try { parts = new Intl.DateTimeFormat('en-US', { timeZone: tz, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', weekday: 'short', hourCycle: 'h23' }).formatToParts(new Date(ms)) } catch (e) { return localNow('Asia/Kuwait', ms) }
+  const o = {}; parts.forEach(p => o[p.type] = p.value);
+  return { date: `${o.year}-${o.month}-${o.day}`, h: +o.hour, m: +o.minute, wd: ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'].indexOf(o.weekday) };
+}
+const fmt12 = (tm, ar) => { let [h, m] = tm.split(':').map(Number); const pm = h >= 12; h = h % 12 || 12; return `${h}:${String(m).padStart(2, '0')} ${ar ? (pm ? 'م' : 'ص') : (pm ? 'pm' : 'am')}` };
+async function sbq(env, path, init = {}) {
+  return fetch(`${env.SB_URL}/rest/v1/${path}`, { ...init, headers: { apikey: env.SB_SERVICE_KEY, ...(String(env.SB_SERVICE_KEY).startsWith('ey') ? { Authorization: `Bearer ${env.SB_SERVICE_KEY}` } : {}), 'content-type': 'application/json', ...(init.headers || {}) } });
+}
+async function runNotify(env) {
+  if (!env.SB_URL || !env.SB_SERVICE_KEY || !env.VAPID_PRIVATE_JWK) return;
+  const res = await sbq(env, 'push_subs?select=user_id,endpoint,p256dh,auth,tz,lang,prefs,gather,gym_days,sent');
+  if (!res.ok) return;
+  const subs = await res.json(), now = Date.now();
+  for (const s of subs) {
+    const L = localNow(s.tz || 'Asia/Kuwait', now), T = localNow(s.tz || 'Asia/Kuwait', now + 864e5);
+    const ar = s.lang !== 'en', pf = s.prefs || {}, sent = s.sent || {}, out = [];
+    if (pf.ayah && L.h >= 8 && L.h < 22 && sent.ayah !== L.date) {
+      const dayN = Math.floor(Date.parse(L.date) / 864e5), a = AYAT[dayN % AYAT.length];
+      out.push(['ayah', L.date, { title: ar ? 'آية اليوم 🌿' : 'Verse of the day 🌿', body: `${a[0]} [${a[1]}]`, tag: 'ayah', lang: s.lang }]);
+    }
+    const g = s.gather;
+    if (pf.gather && g && Array.isArray(g.wds) && g.tm) {
+      const [gh, gm] = g.tm.split(':').map(Number), st = gh * 60 + gm, nowM = L.h * 60 + L.m;
+      if (g.wds.includes(T.wd) && L.h >= 20 && L.h < 23 && sent.g1 !== T.date)
+        out.push(['g1', T.date, { title: ar ? 'بكرة عندك تجمّع صوتي 🎙️' : 'Voice gathering tomorrow 🎙️', body: ar ? `الساعة ${fmt12(g.tm, 1)}. لا تنساه، قروبك ينتظرك.` : `At ${fmt12(g.tm, 0)}. Your group is waiting.`, tag: 'gather', lang: s.lang }]);
+      if (g.wds.includes(L.wd) && nowM >= st - 120 && nowM < st && sent.g2 !== L.date)
+        out.push(['g2', L.date, { title: ar ? 'التجمّع الصوتي اليوم 🎙️' : 'Voice gathering today 🎙️', body: ar ? `يبدأ الساعة ${fmt12(g.tm, 1)}. جهّز نفسك وادخل من القروب.` : `Starts at ${fmt12(g.tm, 0)}. Join from your group.`, tag: 'gather', lang: s.lang }]);
+    }
+    if (pf.gym && Array.isArray(s.gym_days) && s.gym_days.includes(L.wd) && L.h >= 18 && L.h < 22 && sent.gym !== L.date) {
+      const M = ar ? GYM_MSG : GYM_EN, x = M[Math.floor(Date.parse(L.date) / 864e5) % M.length];
+      out.push(['gym', L.date, { title: x[0], body: x[1], tag: 'gym', lang: s.lang }]);
+    }
+    if (!out.length) continue;
+    let gone = false;
+    for (const [k, d, p] of out) {
+      try { const st = await webPush(env, s, p); if (st === 404 || st === 410) { gone = true; break } if (st < 300) sent[k] = d } catch (e) { }
+    }
+    if (gone) await sbq(env, `push_subs?user_id=eq.${s.user_id}`, { method: 'DELETE' });
+    else await sbq(env, `push_subs?user_id=eq.${s.user_id}`, { method: 'PATCH', body: JSON.stringify({ sent }) });
+  }
+}
