@@ -1,0 +1,19 @@
+name: Server
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    env:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npx -y wrangler@4 deploy
+      - run: printf '%s' "${{ secrets.CF_APP_ID }}" | npx -y wrangler@4 secret put CF_APP_ID
+      - run: printf '%s' "${{ secrets.CF_APP_TOKEN }}" | npx -y wrangler@4 secret put CF_APP_TOKEN
