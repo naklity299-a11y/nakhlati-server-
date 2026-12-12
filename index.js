@@ -45,7 +45,7 @@ export class Hub {
   }
 
   newRoom(id, name, max, group) {
-    const r = { id, name: String(name || 'مجلس').slice(0, 60), max: Math.min(5, Math.max(1, max | 0 || 3)), modKey: rnd(16), mem: new Map(), group: !!group, touched: Date.now() };
+    const r = { id, name: String(name || 'مجلس').slice(0, 60), max: Math.min(15, Math.max(1, max | 0 || 3)), modKey: rnd(16), mem: new Map(), group: !!group, touched: Date.now() };
     this.rooms.set(id, r); return r;
   }
 
@@ -56,7 +56,7 @@ export class Hub {
     const id = u.searchParams.get('room') || '';
     let r = this.rooms.get(id);
     const isGroup = /^g-[\w-]{1,80}$/.test(id);
-    if (!r && isGroup) r = this.newRoom(id, u.searchParams.get('name'), 3, true);
+    if (!r && isGroup) r = this.newRoom(id, u.searchParams.get("name"), 5, true);
     const pair = new WebSocketPair(), ws = pair[1];
     ws.accept();
     if (!r) { ws.close(4001, 'no room'); return new Response(null, { status: 101, webSocket: pair[0] }); }
@@ -85,7 +85,7 @@ export class Hub {
         tg.role = 'sp'; tg.hand = 0; this.send(tg, { t: 'go' }); this.bc(r); break;
       case 'stop': if (mod && tg && tg.role === 'sp') { tg.role = 'ls'; tg.tr = null; tg.mute = false; this.send(tg, { t: 'stop' }); this.bc(r) } break;
       case 'kick': if (mod && tg && tg !== m) { r.mem.delete(tg.c); try { tg.ws.close(4000, 'kicked') } catch (e) { } this.bc(r) } break;
-      case 'max': if (mod) { r.max = Math.min(5, Math.max(1, o.v | 0)); this.bc(r) } break;
+      case 'max': if (mod) { r.max = Math.min(15, Math.max(1, o.v | 0)); this.bc(r) } break;
       case 'end': if (mod) { for (const x of r.mem.values()) try { x.ws.close(4001, 'ended') } catch (e) { } r.mem.clear(); this.rooms.delete(r.id) } break;
     }
   }
