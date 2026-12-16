@@ -1,0 +1,47 @@
+name: App
+on:
+  workflow_dispatch:
+  push:
+    paths: ['app/**', '.github/workflows/app.yml']
+jobs:
+  android:
+    runs-on: ubuntu-latest
+    defaults: { run: { working-directory: app } }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with: { repository: naklity299-a11y/Naklity, path: Naklity }
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 21 }
+      - name: Install Capacitor + plugins
+        run: npm i @capacitor/core@latest @capacitor/cli@latest @capacitor/android@latest @capacitor/haptics@latest @capacitor/local-notifications@latest @capacitor/splash-screen@latest @capacitor/status-bar@latest @aparajita/capacitor-biometric-auth@latest
+      - name: Web assets
+        run: WEB_SRC=../Naklity bash scripts/prepare-web.sh
+      - name: Android project
+        run: npx cap add android && npx cap sync android
+      - name: Build debug APK
+        run: cd android && chmod +x gradlew && ./gradlew assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with: { name: nakhlati-android-debug, path: app/android/app/build/outputs/apk/debug/*.apk }
+  ios:
+    runs-on: macos-latest
+    defaults: { run: { working-directory: app } }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with: { repository: naklity299-a11y/Naklity, path: Naklity }
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - name: Install Capacitor + plugins
+        run: npm i @capacitor/core@latest @capacitor/cli@latest @capacitor/ios@latest @capacitor/haptics@latest @capacitor/local-notifications@latest @capacitor/splash-screen@latest @capacitor/status-bar@latest @aparajita/capacitor-biometric-auth@latest
+      - name: Web assets
+        run: WEB_SRC=../Naklity bash scripts/prepare-web.sh
+      - name: iOS project
+        run: npx cap add ios && bash scripts/ios-plist.sh && npx cap sync ios
+      - name: Build for simulator (no signing)
+        run: |
+          cd ios/App
+          if [ -d App.xcworkspace ]; then T="-workspace App.xcworkspace"; else T="-project App.xcodeproj"; fi
+          xcodebuild $T -scheme App -configuration Debug -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO build | tail -20

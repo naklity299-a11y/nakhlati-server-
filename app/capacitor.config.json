@@ -1,0 +1,12 @@
+{
+  "appId": "com.nakhlati.app",
+  "appName": "نخلتي",
+  "webDir": "www",
+  "backgroundColor": "#0f1614",
+  "ios": { "contentInset": "never", "scheme": "Nakhlati", "limitsNavigationsToAppBoundDomains": false },
+  "android": { "allowMixedContent": false },
+  "plugins": {
+    "SplashScreen": { "launchShowDuration": 600, "backgroundColor": "#0f1614", "showSpinner": false },
+    "LocalNotifications": { "iconColor": "#c8902e" }
+  }
+}

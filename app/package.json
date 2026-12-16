@@ -1,0 +1,10 @@
+{
+  "name": "nakhlati-app",
+  "private": true,
+  "version": "1.0.0",
+  "description": "Nakhlati native shell (iOS + Android) built with Capacitor",
+  "scripts": {
+    "web": "bash scripts/prepare-web.sh",
+    "sync": "npm run web && npx cap sync"
+  }
+}
