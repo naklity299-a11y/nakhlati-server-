@@ -12,7 +12,7 @@ jobs:
       - uses: actions/checkout@v4
         with: { repository: naklity299-a11y/Naklity, path: Naklity }
       - uses: actions/setup-node@v4
-        with: { node-version: 22 }
+        with: { node-version: 24 }
       - uses: actions/setup-java@v4
         with: { distribution: temurin, java-version: 21 }
       - name: Install Capacitor + plugins
@@ -33,7 +33,7 @@ jobs:
       - uses: actions/checkout@v4
         with: { repository: naklity299-a11y/Naklity, path: Naklity }
       - uses: actions/setup-node@v4
-        with: { node-version: 22 }
+        with: { node-version: 24 }
       - name: Install Capacitor + plugins
         run: npm i @capacitor/core@latest @capacitor/cli@latest @capacitor/ios@latest @capacitor/haptics@latest @capacitor/local-notifications@latest @capacitor/splash-screen@latest @capacitor/status-bar@latest @aparajita/capacitor-biometric-auth@latest
       - name: Web assets
