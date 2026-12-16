@@ -22,7 +22,7 @@ jobs:
       - name: Android project (target API 36)
         run: |
           npx cap add android
-          sed -i -E 's/(compileSdkVersion|targetSdkVersion) = [0-9]+/\1 = 36/' android/variables.gradle
+          sed -i -E 's/compileSdkVersion = [0-9]+/compileSdkVersion = 37/; s/targetSdkVersion = [0-9]+/targetSdkVersion = 36/' android/variables.gradle
           grep -E 'compileSdkVersion|targetSdkVersion' android/variables.gradle
           npx cap sync android
       - name: Build debug APK
