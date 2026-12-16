@@ -19,8 +19,12 @@ jobs:
         run: npm i @capacitor/core@latest @capacitor/cli@latest @capacitor/android@latest @capacitor/haptics@latest @capacitor/local-notifications@latest @capacitor/splash-screen@latest @capacitor/status-bar@latest @aparajita/capacitor-biometric-auth@latest
       - name: Web assets
         run: WEB_SRC=../Naklity bash scripts/prepare-web.sh
-      - name: Android project
-        run: npx cap add android && npx cap sync android
+      - name: Android project (target API 36)
+        run: |
+          npx cap add android
+          sed -i -E 's/(compileSdkVersion|targetSdkVersion) = [0-9]+/\1 = 36/' android/variables.gradle
+          grep -E 'compileSdkVersion|targetSdkVersion' android/variables.gradle
+          npx cap sync android
       - name: Build debug APK
         run: cd android && chmod +x gradlew && ./gradlew assembleDebug --no-daemon
       - uses: actions/upload-artifact@v4
