@@ -27,8 +27,8 @@ export class Hub {
     try {
       if (p === '/') return json({ app: 'nakhlati-majlis' });
       if (p === '/rooms' && req.method === 'GET') return this.list(u);
-      if (p === '/rooms' && req.method === 'POST') return this.create(await req.json().catch(() => ({})));
-      if (p === '/ws') return this.join(req, u);
+      if (p === '/rooms' && req.method === 'POST') { const b = await req.json().catch(() => ({})); if (!(this.env.OWNER_KEY && b.ak === this.env.OWNER_KEY)) return json({ error: 'groups only' }, 403); return this.create(b); }
+      if (p === '/ws') return await this.join(req, u);
       const m = p.match(/^\/sfu\/([^/]+)\/([^/]+)\/(new|tracks|reneg)$/);
       if (m) return this.sfu(req, m[1], m[2], m[3]);
       return json({ error: 'not found' }, 404);
@@ -40,7 +40,7 @@ export class Hub {
   list(u) {
     this.clean();
     const ids = (u.searchParams.get('ids') || '').split(',').filter(Boolean);
-    const pick = ids.length ? ids.map(i => this.rooms.get(i)).filter(Boolean) : [...this.rooms.values()].filter(r => !r.group);
+    const pick = ids.map(i => this.rooms.get(i)).filter(Boolean);
     return json({ rooms: pick.map(r => ({ id: r.id, name: r.name, n: r.mem.size, live: [...r.mem.values()].some(x => x.role === 'mod') })) });
   }
 
@@ -51,24 +51,63 @@ export class Hub {
 
   create(b) { this.clean(); const r = this.newRoom('r' + rnd(6), b.name, b.max, false); return json({ id: r.id, modKey: r.modKey }); }
 
-  join(req, u) {
+  async who(tk, gid) {
+    const env = this.env;
+    if (!tk || !env.SB_URL || !env.SB_SERVICE_KEY) return null;
+    const ur = await fetch(`${env.SB_URL}/auth/v1/user`, { headers: { apikey: env.SB_SERVICE_KEY, Authorization: `Bearer ${tk}` } });
+    if (!ur.ok) return null;
+    const u = await ur.json(); if (!u || !u.id) return null;
+    const uid = u.id, g = encodeURIComponent(gid);
+    const [mem, adm, ban, prof] = await Promise.all([
+      sbq(env, `group_members?group_id=eq.${g}&user_id=eq.${uid}&status=eq.member&select=role`).then(r => r.json()).catch(() => []),
+      sbq(env, `admins?user_id=eq.${uid}&select=user_id`).then(r => r.json()).catch(() => []),
+      sbq(env, `bans?user_id=eq.${uid}&select=until`).then(r => r.json()).catch(() => []),
+      sbq(env, `profiles?id=eq.${uid}&select=nick,total`).then(r => r.json()).catch(() => [])]);
+    const admin = Array.isArray(adm) && adm.length > 0;
+    const role = Array.isArray(mem) && mem[0] ? mem[0].role : null;
+    const banned = Array.isArray(ban) && ban.some(b => !b.until || Date.parse(b.until) > Date.now());
+    const p = Array.isArray(prof) && prof[0] ? prof[0] : {};
+    const newb = !admin && (Date.now() - Date.parse(u.created_at || 0) < 48 * 3600e3);
+    return { uid, admin, role, banned, newb, nick: p.nick || '؟', d: p.total | 0 };
+  }
+
+  async join(req, u) {
     if (req.headers.get('Upgrade') !== 'websocket') return json({ error: 'websocket only' }, 426);
     const id = u.searchParams.get('room') || '';
-    let r = this.rooms.get(id);
-    const isGroup = /^g-[\w-]{1,80}$/.test(id);
-    if (!r && isGroup) r = this.newRoom(id, u.searchParams.get("name"), 5, true);
     const pair = new WebSocketPair(), ws = pair[1];
     ws.accept();
-    if (!r) { ws.close(4001, 'no room'); return new Response(null, { status: 101, webSocket: pair[0] }); }
-    if (r.mem.size >= MAX_MEMBERS) { ws.close(4002, 'full'); return new Response(null, { status: 101, webSocket: pair[0] }); }
+    const no = (code, why) => { try { ws.close(code, why) } catch (e) { } return new Response(null, { status: 101, webSocket: pair[0] }); };
     const ak = u.searchParams.get('ak'), mk = u.searchParams.get('mk');
-    const isMod = (mk && mk === r.modKey) || (ak && this.env.OWNER_KEY && ak === this.env.OWNER_KEY) || (r.group && u.searchParams.get('gm') === '1');
-    const m = { c: rnd(6), key: rnd(16), nick: String(u.searchParams.get('nick') || '؟').slice(0, 30), d: u.searchParams.get('d') | 0, role: isMod ? 'mod' : 'ls', hand: 0, mute: false, sid: null, tr: null, ws };
+    const owner = !!(ak && this.env.OWNER_KEY && ak === this.env.OWNER_KEY);
+    const gm = id.match(/^g-([0-9a-f-]{36})$/);
+    let r = this.rooms.get(id), me = null;
+    if (gm) {
+      me = await this.who(u.searchParams.get('tk'), gm[1]);
+      if (!me && !owner) return no(4005, 'auth');
+      if (me && me.banned && !me.admin) return no(4003, 'banned');
+      if (me && !me.role && !me.admin && !owner) return no(4005, 'not member');
+      if (!r) r = this.newRoom(id, u.searchParams.get('name'), 5, true);
+    }
+    if (!r) return no(4001, 'no room');
+    if (r.mem.size >= MAX_MEMBERS) return no(4002, 'full');
+    const isMod = owner || (mk && mk === r.modKey) || (me && (me.admin || me.role === 'owner' || me.role === 'mod'));
+    const hasMod = [...r.mem.values()].some(x => x.role === 'mod');
+    if (r.group && !isMod && !hasMod) return no(4004, 'no host');
+    const m = { c: rnd(6), key: rnd(16), uid: me && me.uid, newb: !!(me && me.newb), nick: me ? String(me.nick).slice(0, 30) : String(u.searchParams.get('nick') || '؟').slice(0, 30), d: me ? me.d : (u.searchParams.get('d') | 0), role: isMod ? 'mod' : 'ls', hand: 0, mute: false, sid: null, tr: null, ws };
+    for (const x of [...r.mem.values()]) if (m.uid && x.uid === m.uid) { r.mem.delete(x.c); try { x.ws.close(4007, 'dup') } catch (e) { } }
+    if (isMod && r.hostT) { clearTimeout(r.hostT); r.hostT = null; }
     r.mem.set(m.c, m); r.touched = Date.now();
-    this.send(m, { t: 'me', c: m.c, key: m.key, role: m.role });
+    this.send(m, { t: 'me', c: m.c, key: m.key, role: m.role, newb: m.newb });
     this.bc(r);
     ws.addEventListener('message', e => { let o; try { o = JSON.parse(e.data) } catch (x) { return } this.onMsg(r, m, o) });
-    const bye = () => { if (r.mem.get(m.c) === m) { r.mem.delete(m.c); r.touched = Date.now(); this.bc(r) } };
+    const bye = () => {
+      if (r.mem.get(m.c) !== m) return;
+      r.mem.delete(m.c); r.touched = Date.now(); this.bc(r);
+      if (r.group && m.role === 'mod' && ![...r.mem.values()].some(x => x.role === 'mod') && r.mem.size) {
+        for (const x of r.mem.values()) this.send(x, { t: 'nohost', s: 60 });
+        r.hostT = setTimeout(() => { if ([...r.mem.values()].some(x => x.role === 'mod')) return; for (const x of r.mem.values()) try { x.ws.close(4006, 'host left') } catch (e) { } r.mem.clear(); this.rooms.delete(r.id); }, 60000);
+      }
+    };
     ws.addEventListener('close', bye); ws.addEventListener('error', bye);
     return new Response(null, { status: 101, webSocket: pair[0] });
   }
@@ -76,11 +115,12 @@ export class Hub {
   onMsg(r, m, o) {
     const mod = m.role === 'mod', tg = o.c && r.mem.get(o.c);
     switch (o.t) {
-      case 'hand': if (m.role === 'ls') { m.hand = o.v ? Date.now() : 0; this.bc(r) } break;
+      case 'hand': if (m.role === 'ls') { if (m.newb && o.v) { this.send(m, { t: 'err', e: 'new' }); break } m.hand = o.v ? Date.now() : 0; this.bc(r) } break;
       case 'mute': m.mute = !!o.v; this.bc(r); break;
       case 'leave': if (m.role === 'sp') m.role = 'ls'; m.tr = null; m.mute = false; this.bc(r); break;
       case 'allow':
         if (!mod || !tg || tg.role !== 'ls') break;
+        if (tg.newb) { this.send(m, { t: 'err', e: 'new' }); break }
         if ([...r.mem.values()].filter(x => x.role === 'sp').length >= r.max) { this.send(m, { t: 'err', e: 'max' }); break }
         tg.role = 'sp'; tg.hand = 0; this.send(tg, { t: 'go' }); this.bc(r); break;
       case 'stop': if (mod && tg && tg.role === 'sp') { tg.role = 'ls'; tg.tr = null; tg.mute = false; this.send(tg, { t: 'stop' }); this.bc(r) } break;
