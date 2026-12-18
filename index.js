@@ -274,8 +274,15 @@ async function translate(req, env) {
     const hit = await cache.match(key);
     if (hit) { out.push(await hit.text()); continue; }
     try {
-      const r = await env.AI.run('@cf/meta/m2m100-1.2b', { text: t, source_lang: from, target_lang: to });
-      const tr = (r && r.translated_text) || '';
+      let tr = '';
+      try {
+        const sys = to === 'arabic'
+          ? 'You are a professional translator for a supportive recovery community chat. Translate the user message into natural, clear Arabic that Gulf (Kuwaiti/Saudi) readers understand easily. Keep the exact meaning, tone, names and emojis. Do not add, explain or answer anything. Output only the translation.'
+          : 'You are a professional translator for a supportive recovery community chat. Translate the user message (it may be in Gulf Arabic dialect) into natural, clear English. Keep the exact meaning, tone, names and emojis. Do not add, explain or answer anything. Output only the translation.';
+        const r = await env.AI.run('@cf/meta/llama-3.3-70b-instruct-fp8-fast', { messages: [{ role: 'system', content: sys }, { role: 'user', content: t }], max_tokens: 400, temperature: 0.1 });
+        tr = String((r && r.response) || '').trim().replace(/^["“]|["”]$/g, '');
+      } catch (e) {}
+      if (!tr) { const r2 = await env.AI.run('@cf/meta/m2m100-1.2b', { text: t, source_lang: from, target_lang: to }); tr = (r2 && r2.translated_text) || ''; }
       out.push(tr);
       if (tr) await cache.put(key, new Response(tr, { headers: { 'cache-control': 'max-age=2592000' } }));
     } catch (e) { out.push(''); }
