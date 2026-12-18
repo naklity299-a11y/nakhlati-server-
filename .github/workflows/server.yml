@@ -21,6 +21,9 @@ jobs:
         env:
           SBK: ${{ secrets.SB_SERVICE_KEY }}
           VPJ: ${{ secrets.VAPID_PRIVATE_JWK }}
+          TKI: ${{ secrets.TURN_KEY_ID }}
+          TKT: ${{ secrets.TURN_KEY_TOKEN }}
         run: |
           if [ -n "$SBK" ]; then printf '%s' "$SBK" | npx -y wrangler@4 secret put SB_SERVICE_KEY; fi
           if [ -n "$VPJ" ]; then printf '%s' "$VPJ" | npx -y wrangler@4 secret put VAPID_PRIVATE_JWK; fi
+          if [ -n "$TKI" ] && [ -n "$TKT" ]; then printf '%s' "$TKI" | npx -y wrangler@4 secret put TURN_KEY_ID; printf '%s' "$TKT" | npx -y wrangler@4 secret put TURN_KEY_TOKEN; fi

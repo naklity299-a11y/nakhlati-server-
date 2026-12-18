@@ -31,7 +31,7 @@ export class Hub {
       if (p === '/rooms' && req.method === 'GET') return this.list(u);
       if (p === '/rooms' && req.method === 'POST') { const b = await req.json().catch(() => ({})); if (!(this.env.OWNER_KEY && b.ak === this.env.OWNER_KEY)) return json({ error: 'groups only' }, 403); return this.create(b); }
       if (p === '/ws') return await this.join(req, u);
-      const m = p.match(/^\/sfu\/([^/]+)\/([^/]+)\/(new|tracks|reneg)$/);
+      const m = p.match(/^\/sfu\/([^/]+)\/([^/]+)\/(new|tracks|reneg|ice)$/);
       if (m) return this.sfu(req, m[1], m[2], m[3]);
       return json({ error: 'not found' }, 404);
     } catch (e) { return json({ error: String(e && e.message || e) }, 500); }
@@ -143,6 +143,15 @@ export class Hub {
     const m = r && [...r.mem.values()].find(x => x.key === key);
     if (!m) return json({ error: 'not in room' }, 403);
     const auth = { Authorization: `Bearer ${this.env.CF_APP_TOKEN}`, 'content-type': 'application/json' };
+    if (op === 'ice') {
+      const dflt = { iceServers: [{ urls: 'stun:stun.cloudflare.com:3478' }] };
+      if (!this.env.TURN_KEY_ID || !this.env.TURN_KEY_TOKEN) return json(dflt);
+      try {
+        const rr = await fetch(`https://rtc.live.cloudflare.com/v1/turn/keys/${this.env.TURN_KEY_ID}/credentials/generate-ice-servers`, { method: 'POST', headers: { Authorization: `Bearer ${this.env.TURN_KEY_TOKEN}`, 'content-type': 'application/json' }, body: JSON.stringify({ ttl: 7200 }) });
+        const o = await rr.json(); const L = o && o.iceServers ? (Array.isArray(o.iceServers) ? o.iceServers : [o.iceServers]) : [];
+        return json(L.length ? { iceServers: L } : dflt);
+      } catch (e) { return json(dflt); }
+    }
     if (op === 'new') {
       const res = await fetch(`${CF(this.env)}/sessions/new`, { method: 'POST', headers: auth });
       const o = await res.json(); if (o.sessionId) m.sid = o.sessionId; return json(o, res.status);
