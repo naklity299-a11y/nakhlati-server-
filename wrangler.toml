@@ -10,6 +10,9 @@ class_name = "Hub"
 tag = "v1"
 new_sqlite_classes = ["Hub"]
 
+[ai]
+binding = "AI"
+
 [triggers]
 crons = ["*/15 * * * *"]
 

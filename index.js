@@ -14,6 +14,7 @@ const MAX_MEMBERS = 60;
 export default {
   async fetch(req, env) {
     if (req.method === 'OPTIONS') return new Response(null, { status: 204, headers: H });
+    if (new URL(req.url).pathname === '/tr' && req.method === 'POST') return translate(req, env);
     return env.HUB.get(env.HUB.idFromName('hub')).fetch(req);
   },
   async scheduled(ev, env, ctx) { ctx.waitUntil(runNotify(env)); }
@@ -246,4 +247,38 @@ async function runNotify(env) {
     if (gone) await sbq(env, `push_subs?user_id=eq.${s.user_id}`, { method: 'DELETE' });
     else await sbq(env, `push_subs?user_id=eq.${s.user_id}`, { method: 'PATCH', body: JSON.stringify({ sent }) });
   }
+}
+
+
+/* ===== الترجمة التلقائية للشات (Cloudflare Workers AI) ===== */
+const TOKS = new Map();
+async function okTok(tk, env) {
+  if (!tk || !env.SB_SERVICE_KEY) return false;
+  const c = TOKS.get(tk); if (c && c > Date.now()) return true;
+  const r = await fetch(`${env.SB_URL}/auth/v1/user`, { headers: { apikey: env.SB_SERVICE_KEY, Authorization: `Bearer ${tk}` } });
+  if (!r.ok) return false;
+  if (TOKS.size > 2000) TOKS.clear();
+  TOKS.set(tk, Date.now() + 10 * 60e3); return true;
+}
+async function translate(req, env) {
+  const b = await req.json().catch(() => ({}));
+  if (!env.AI) return json({ error: 'no_ai' }, 503);
+  if (!(await okTok(b.tk, env))) return json({ error: 'auth' }, 401);
+  const to = b.to === 'ar' ? 'arabic' : 'english', from = to === 'arabic' ? 'english' : 'arabic';
+  const items = (Array.isArray(b.items) ? b.items : []).slice(0, 20).map(x => String(x || '').slice(0, 500));
+  const cache = caches.default, out = [];
+  for (const t of items) {
+    if (!t.trim()) { out.push(''); continue; }
+    const h = [...new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(to + '|' + t)))].map(x => x.toString(16).padStart(2, '0')).join('');
+    const key = new Request('https://tr.cache/' + h);
+    const hit = await cache.match(key);
+    if (hit) { out.push(await hit.text()); continue; }
+    try {
+      const r = await env.AI.run('@cf/meta/m2m100-1.2b', { text: t, source_lang: from, target_lang: to });
+      const tr = (r && r.translated_text) || '';
+      out.push(tr);
+      if (tr) await cache.put(key, new Response(tr, { headers: { 'cache-control': 'max-age=2592000' } }));
+    } catch (e) { out.push(''); }
+  }
+  return json({ out });
 }
