@@ -295,7 +295,7 @@ async function translate(req, env) {
 /* ===== مساعد نخلتي: يجاوب عن التطبيق بس، وبدون أي معلومات شخصية ===== */
 const GUIDE = `
 App: "Nakhlati" (نخلتي) — a free, anonymous Arabic/English app (PWA, works on iPhone and Android, add it to the home screen) that helps adults (18+) quit porn, masturbation and other habits (smoking, vaping, etc). Theme: you plant a palm seedling that grows with your clean days.
-Main tabs (bottom bar): الرئيسية Home, يومي My day, طوارئ SOS (red middle button labelled "طوارئ" / "SOS now"), تماريني Workouts, المجتمع Community, مساحتي My space. Top icons: gear = Settings, pen = notebook (دفتري), crossed eye = quick exit/lock the app instantly, EN/ع = switch the whole app language, crown = admin panel (admins only).
+Main tabs (bottom bar): الرئيسية Home, يومي My day, طوارئ SOS (red middle button shows "نجدة" with label "طوارئ" in Arabic, "SOS" with label "Emergency" in English), تماريني Workouts, المجتمع Community, مساحتي My space. Top icons: gear = Settings, pen = notebook (دفتري), crossed eye = quick exit/lock the app instantly, EN/ع = switch the whole app language, crown = admin panel (admins only).
 Home: clean-days counter, palm that grows, watering, daily pledge (أتعهد), "log urge", weekly insights on Friday, reset counter for a fresh start (history kept; day gets a small red mark). Medals unlock only after full days are completed (7, 30, ...).
 SOS: steps, 90-second breathing, your personal plan and alternatives (you set alternative activities and their minutes).
 Relapse analysis (تحليل الانتكاسة): in My space; answer guided questions; after 24 hours it moves to the analyses archive; shows patterns.
